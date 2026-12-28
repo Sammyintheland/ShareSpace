@@ -1,0 +1,173 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function memberPath(workspaceId, uid) {
+      return /databases/$(database)/documents/workspaces/$(workspaceId)/members/$(uid);
+    }
+
+    function isMember(workspaceId) {
+      return signedIn() && exists(memberPath(workspaceId, request.auth.uid));
+    }
+
+    function isAdmin(workspaceId) {
+      return isMember(workspaceId) &&
+        get(memberPath(workspaceId, request.auth.uid)).data.role == 'Administrator';
+    }
+
+    function isAdminAfter(workspaceId) {
+      return signedIn() &&
+        existsAfter(memberPath(workspaceId, request.auth.uid)) &&
+        getAfter(memberPath(workspaceId, request.auth.uid)).data.role == 'Administrator';
+    }
+
+    match /users/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list: if false;
+
+      // New accounts start without a workspace. Workspace creation/join can
+      // attach the profile in the same atomic batch as the member record.
+      allow create: if signedIn() && request.auth.uid == uid &&
+        (
+          request.resource.data.workspaceId == null ||
+          (
+            request.resource.data.workspaceId is string &&
+            existsAfter(memberPath(request.resource.data.workspaceId, uid))
+          )
+        );
+
+      allow update: if signedIn() && request.auth.uid == uid &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'email', 'workspaceId', 'updatedAt']) &&
+        (
+          request.resource.data.workspaceId == resource.data.workspaceId ||
+          request.resource.data.workspaceId == null ||
+          (
+            request.resource.data.workspaceId is string &&
+            existsAfter(memberPath(request.resource.data.workspaceId, uid))
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /workspaces/{workspaceId} {
+      allow get: if signedIn() &&
+        (resource.data.ownerUid == request.auth.uid || isMember(workspaceId));
+      allow list: if false;
+      allow create: if signedIn() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.name is string;
+      allow update, delete: if isAdmin(workspaceId);
+
+      match /members/{uid} {
+        // During invitation joining, a signed-in user must be able to check
+        // whether their own member document already exists before creating it.
+        // Other member records remain visible only to workspace members.
+        allow get: if signedIn() &&
+          (request.auth.uid == uid || isMember(workspaceId));
+        allow list: if isMember(workspaceId);
+
+        // Workspace creator is added as Administrator in the same batch as
+        // the workspace document. Other users need a valid active invite.
+        allow create: if signedIn() && request.auth.uid == uid &&
+          (
+            (
+              getAfter(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerUid == request.auth.uid &&
+              request.resource.data.role == 'Administrator'
+            ) ||
+            (
+              request.resource.data.role == 'Member' &&
+              request.resource.data.uid == request.auth.uid &&
+              request.resource.data.inviteCode is string &&
+              exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+              exists(/databases/$(database)/documents/workspaceInvites/$(request.resource.data.inviteCode)) &&
+              get(/databases/$(database)/documents/workspaceInvites/$(request.resource.data.inviteCode)).data.workspaceId == workspaceId &&
+              get(/databases/$(database)/documents/workspaceInvites/$(request.resource.data.inviteCode)).data.active == true
+            )
+          );
+
+        // Members can update their own display details, but not their role.
+        // Administrators can change another member's role without changing identity fields.
+        allow update: if (
+          signedIn() && request.auth.uid == uid &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.role == resource.data.role &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'email', 'initials'])
+        ) || (
+          isAdmin(workspaceId) && uid != request.auth.uid &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role']) &&
+          request.resource.data.role in ['Administrator', 'Member']
+        );
+
+        allow delete: if isAdmin(workspaceId) && uid != request.auth.uid;
+      }
+
+      match /resources/{id} {
+        allow read: if isMember(workspaceId);
+        allow create, update, delete: if isAdmin(workspaceId);
+      }
+
+      match /requests/{id} {
+        allow read: if isMember(workspaceId);
+        allow create: if isMember(workspaceId) &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.status == 'Pending';
+        allow update, delete: if isAdmin(workspaceId);
+      }
+
+      match /loans/{id} {
+        allow read: if isMember(workspaceId);
+        allow create, update, delete: if isAdmin(workspaceId);
+      }
+
+      match /activity/{id} {
+        allow read: if isMember(workspaceId);
+        // Any workspace member can create an audit event for their own action.
+        // Only administrators can edit or delete historical activity records.
+        allow create: if isMember(workspaceId) &&
+          request.resource.data.actorUid == request.auth.uid &&
+          request.resource.data.actorName is string &&
+          request.resource.data.action is string &&
+          request.resource.data.description is string;
+        allow update, delete: if isAdmin(workspaceId);
+      }
+
+      match /notifications/{notificationId} {
+        // A user can only read and manage notifications addressed to their own account.
+        allow get, list: if isMember(workspaceId) &&
+          resource.data.recipientUid == request.auth.uid;
+        // Members can notify other members in the same workspace about workflow events.
+        allow create: if isMember(workspaceId) &&
+          request.resource.data.actorUid == request.auth.uid &&
+          request.resource.data.recipientUid is string &&
+          exists(memberPath(workspaceId, request.resource.data.recipientUid)) &&
+          request.resource.data.title is string &&
+          request.resource.data.message is string &&
+          request.resource.data.type is string &&
+          request.resource.data.read == false;
+        allow update: if isMember(workspaceId) &&
+          resource.data.recipientUid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt']) &&
+          request.resource.data.read is bool;
+        allow delete: if isMember(workspaceId) &&
+          resource.data.recipientUid == request.auth.uid;
+      }
+    }
+
+    match /workspaceInvites/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.workspaceId is string &&
+        isAdminAfter(request.resource.data.workspaceId);
+      allow update, delete: if signedIn() &&
+        isAdmin(resource.data.workspaceId);
+    }
+  }
+}
